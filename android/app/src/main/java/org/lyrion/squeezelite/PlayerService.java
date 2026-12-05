@@ -103,11 +103,14 @@ public class PlayerService extends MediaBrowserServiceCompat {
     // An output disconnect this close to an Android Auto session end is left to the Android Auto settings
     private static final long CAR_SESSION_END_MARGIN_MS = 10000;
     private boolean pauseOnAndroidAutoConnect = false;
+    private AndroidAutoSessionAction androidAutoSessionAction = null;
     private BroadcastReceiver noisyReceiver = null;
     private long lastPauseKeyTime = 0;
     // When Lyrion last started the player for a car connect, 0 if never
     private long carConnectingAt = 0;
     private boolean started = false;
+    // Debug builds: what plays where (Android 9+)
+    private AudioRouteLog routeLog = null;
 
     // stopService() is not enough, as Android Auto can keep the service bound and so alive
     public static void stop(Context context) {
@@ -137,6 +140,10 @@ public class PlayerService extends MediaBrowserServiceCompat {
         // again by the same service.
         mediaSession = new MediaSessionCompat(getApplicationContext(), "Squeezelite");
         setSessionToken(mediaSession.getSessionToken());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            routeLog = new AudioRouteLog(this, this::checkCarSpeaker);
+            routeLog.start();
+        }
     }
 
     @Override
@@ -144,6 +151,10 @@ public class PlayerService extends MediaBrowserServiceCompat {
         super.onDestroy();
         Utils.debug("");
         stopForegroundService();
+        if (null!=routeLog) {
+            routeLog.stop();
+            routeLog = null;
+        }
         if (mediaSession != null) {
             mediaSession.release();
             mediaSession = null;
@@ -363,7 +374,7 @@ public class PlayerService extends MediaBrowserServiceCompat {
         // Separate settings: e.g. a controller (Lyrion) may start playback as the car connects, which needs Android
         // Auto's focus grab at startup reclaimed, but playback still paused when the car disconnects
         pauseOnAndroidAutoConnect = prefs.getBoolean(Prefs.PAUSE_ON_ANDROID_AUTO_CONNECT_KEY, false);
-        AndroidAutoSessionAction androidAutoSessionAction = AndroidAutoSessionAction.forSettings(
+        androidAutoSessionAction = AndroidAutoSessionAction.forSettings(
                 prefs.getBoolean(Prefs.AUTOSTART_ANDROID_AUTO_KEY, false),
                 prefs.getBoolean(Prefs.PAUSE_ON_ANDROID_AUTO_DISCONNECT_KEY, false));
         boolean useAudioFocus = prefs.getBoolean(Prefs.AUDIO_FOCUS_KEY, Prefs.DEFAULT_AUDIO_FOCUS);
@@ -567,6 +578,24 @@ public class PlayerService extends MediaBrowserServiceCompat {
         }
     }
 
+    // During an Android Auto session media should go to the car: Android Auto captures it (its audio policy) for as
+    // long as the session runs. Car 2026-12-05 13:24: the car was switched off right after a short move, Android
+    // Auto still connected through the wireless adapter, Lyrion resumed, and the phone's speaker played a few
+    // seconds at the volume synchronised from LMS. If media would go to the speaker while a session runs and this
+    // plays, stop the output and pause. Not when the session's end is left to resume on the phone.
+    private void checkCarSpeaker() {
+        Library library = lib;
+        CarConnection connection = carConnection;
+        AudioRouteLog route = routeLog;
+        if (null==library || !library.isPlaying() || null==connection || 0==connection.connectedSince() ||
+                null==route || AndroidAutoSessionAction.RESUME==androidAutoSessionAction || !route.mediaGoesToSpeaker()) {
+            return;
+        }
+        Utils.info("Android Auto is connected but media would play on the phone's speaker: pausing");
+        library.stopOutput();
+        pausePlayback();
+    }
+
     private void pausePlayback() {
         cancelPendingResume();
         if (null!=lib) {
@@ -581,6 +610,9 @@ public class PlayerService extends MediaBrowserServiceCompat {
     }
 
     private void handleAndroidAutoSessionEnd(AndroidAutoSessionAction action) {
+        if (null!=routeLog) {
+            routeLog.logNow("Android Auto session ended");
+        }
         switch (action) {
             case STOP:
                 stopForegroundService();
@@ -657,6 +689,9 @@ public class PlayerService extends MediaBrowserServiceCompat {
                 } catch (Exception e) {
                     Utils.error("Failed to handle audio focus", e);
                 }
+            }
+            if (playing) {
+                checkCarSpeaker();
             }
             NowPlaying np = nowPlaying;
             if (null!=np) {
