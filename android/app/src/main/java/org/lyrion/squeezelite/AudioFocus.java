@@ -59,6 +59,11 @@ public class AudioFocus {
     private final AudioManager.OnAudioFocusChangeListener listener = this::onFocusChange;
     private final Runnable reclaimTask = this::reclaim;
 
+    // Held for a resume the controller (Lyrion) starts as the car connects (see holdForCar)
+    private long holdUntil = 0;
+    private final Runnable holdEnd = this::endHold;
+    private final Runnable holdReacquire = this::reacquireHold;
+
     public AudioFocus(Context context, Library lib, CarConnection carConnection, boolean resumeOnCarConnection) {
         this.context = context.getApplicationContext();
         this.audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
@@ -86,6 +91,19 @@ public class AudioFocus {
                 break;
             case AudioManager.AUDIOFOCUS_LOSS:
                 haveFocus = false;
+                if (holding() && !lib.isPlaying()) {
+                    // Nothing to pause yet. Android Auto takes focus as its session starts: take it back then, as
+                    // the startup reclaim does; a later loss is another app, which keeps it.
+                    if (mayBeCarStarting()) {
+                        Utils.debug("Focus held for the car's resume lost as the car connects - taking it back");
+                        handler.removeCallbacks(holdReacquire);
+                        handler.postDelayed(holdReacquire, RECLAIM_DELAY);
+                    } else {
+                        Utils.debug("Focus held for the car's resume lost to another app");
+                        clearHold();
+                    }
+                    break;
+                }
                 // Only resumed later if it was playing: 'pause 0' on a stopped player starts its playlist from the top
                 boolean wasPlaying = lib.isPlaying();
                 if (wasPlaying && inOrJustAfterCarSession()) {
@@ -212,7 +230,48 @@ public class AudioFocus {
         }
     }
 
+    /**
+     * The controller is about to resume playback for a car connect (car 2026-12-07 07:48: the car started its radio
+     * while the resume waited for the player to reconnect to LMS). Take the audio focus now, so that Android Auto
+     * claims the car's audio, and keep it until playback starts or for ms at most.
+     */
+    public void holdForCar(long ms) {
+        holdUntil = SystemClock.elapsedRealtime() + ms;
+        Utils.debug("Holding the audio focus for the car's resume, up to " + (ms / 1000) + " s");
+        handler.removeCallbacks(holdEnd);
+        handler.postDelayed(holdEnd, ms);
+        acquire();
+    }
+
+    private boolean holding() {
+        return 0!=holdUntil && SystemClock.elapsedRealtime() < holdUntil;
+    }
+
+    private void reacquireHold() {
+        if (holding() && !haveFocus) {
+            acquire();
+        }
+    }
+
+    private void endHold() {
+        if (0==holdUntil) {
+            return;
+        }
+        clearHold();
+        if (!lib.isPlaying() && !pausedByLoss) {
+            Utils.debug("Nothing played for the car's resume, releasing the audio focus");
+            releaseFocus();
+        }
+    }
+
+    private void clearHold() {
+        holdUntil = 0;
+        handler.removeCallbacks(holdEnd);
+        handler.removeCallbacks(holdReacquire);
+    }
+
     public void request() {
+        clearHold();
         pausedByLoss = false;
         suppressAutoResume = false;
         lostFocusDuringCarSession = false;
@@ -273,6 +332,9 @@ public class AudioFocus {
     }
 
     public void abandon() {
+        if (holding()) {
+            return; // not played yet (see holdForCar)
+        }
         if (pausedByLoss) {
             // Our own pause, on losing focus - keep the request so focus can be regained
             return;
@@ -281,6 +343,7 @@ public class AudioFocus {
     }
 
     public void release() {
+        clearHold();
         pausedByLoss = false;
         lostFocusDuringCarSession = false;
         reclaimDeadline = 0;

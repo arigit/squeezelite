@@ -70,6 +70,9 @@ public class PlayerService extends MediaBrowserServiceCompat {
     // Set by Lyrion when it starts the player because Android Auto connected: the car's pause key can arrive
     // before Android Auto's connection state says connected
     public static final String CAR_CONNECTING_EXTRA = "carConnecting";
+    // With carConnecting: the controller will resume playback (see AudioFocus.holdForCar)
+    public static final String CAR_RESUME_EXTRA = "carResume";
+    private static final long CAR_RESUME_FOCUS_HOLD_MS = 25000;
     public static final String NOTIFICATION_CHANNEL_ID = "squeezelite_service";
     private static final int MSG_ID = 1;
 
@@ -208,6 +211,10 @@ public class PlayerService extends MediaBrowserServiceCompat {
         } else {
             // Every startForegroundService() needs a startForeground(), or Android kills the service
             goForeground();
+        }
+        if (null!=intent && intent.getBooleanExtra(CAR_CONNECTING_EXTRA, false) &&
+                intent.getBooleanExtra(CAR_RESUME_EXTRA, false) && null!=audioFocus && null!=lib && !lib.isPlaying()) {
+            audioFocus.holdForCar(CAR_RESUME_FOCUS_HOLD_MS);
         }
 
         SharedPreferences prefs = Prefs.get(this);
